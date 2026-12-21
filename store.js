@@ -40,17 +40,34 @@ async function readCollection(name, label) {
   return rows;
 }
 
+const FIRESTORE_BATCH_LIMIT = 400;
+
+async function commitBatchedOps(ops) {
+  for (let i = 0; i < ops.length; i += FIRESTORE_BATCH_LIMIT) {
+    const batch = db.batch();
+    const chunk = ops.slice(i, i + FIRESTORE_BATCH_LIMIT);
+    for (const op of chunk) {
+      if (op.type === "delete") {
+        batch.delete(op.ref);
+      } else {
+        batch.set(op.ref, op.data);
+      }
+    }
+    await batch.commit();
+  }
+}
+
 async function replaceCollection(name, label, rows) {
   const snapshot = await collectionRef(name).get();
-  const batch = db.batch();
+  const ops = [];
   for (const doc of snapshot.docs) {
-    batch.delete(doc.ref);
+    ops.push({ type: "delete", ref: doc.ref });
   }
   for (const row of rows) {
     if (!row?.id) continue;
-    batch.set(collectionRef(name).doc(String(row.id)), row);
+    ops.push({ type: "set", ref: collectionRef(name).doc(String(row.id)), data: row });
   }
-  await batch.commit();
+  await commitBatchedOps(ops);
   log(`${label} saved`, { count: rows.length });
 }
 
@@ -221,25 +238,32 @@ export async function addSubscribersBulk(channelIdNormalized, numbers) {
   const subscribers = await getSubscribers();
   const cleaned = [...new Set(numbers.map((x) => String(x || "").trim()).filter(Boolean))];
   const now = new Date().toISOString();
-  const byKey = new Map(subscribers.map((row) => [`${row.channelIdNormalized}|${row.number}`, row]));
-  let inserted = 0;
+  const existingKeys = new Set(subscribers.map((row) => `${row.channelIdNormalized}|${row.number}`));
+  const toInsert = [];
 
   for (const number of cleaned) {
     const key = `${channelIdNormalized}|${number}`;
-    if (byKey.has(key)) continue;
-    byKey.set(key, {
+    if (existingKeys.has(key)) continue;
+    existingKeys.add(key);
+    toInsert.push({
       id: `${channelIdNormalized}:${number}`,
       channelIdNormalized,
       number,
       createdAt: now
     });
-    inserted += 1;
   }
 
-  const next = Array.from(byKey.values());
-  await saveSubscribers(next);
-  log("subscribers bulk add", { channelIdNormalized, requested: cleaned.length, inserted });
-  return { requested: cleaned.length, inserted, skipped: cleaned.length - inserted };
+  if (toInsert.length > 0) {
+    await commitBatchedOps(
+      toInsert.map((row) => ({
+        type: "set",
+        ref: collectionRef(COLLECTIONS.subscribers).doc(String(row.id)),
+        data: row
+      }))
+    );
+  }
+  log("subscribers bulk add", { channelIdNormalized, requested: cleaned.length, inserted: toInsert.length });
+  return { requested: cleaned.length, inserted: toInsert.length, skipped: cleaned.length - toInsert.length };
 }
 
 // Intervals
@@ -286,10 +310,18 @@ export async function saveJoinInvites(invites) {
 }
 
 export async function addJoinInvitesBulk(invites) {
-  const current = await getJoinInvites();
-  const next = [...invites, ...current];
-  await saveJoinInvites(next);
-  log("join invites bulk add", { requested: invites.length, stored: next.length });
+  if (invites.length > 0) {
+    await commitBatchedOps(
+      invites
+        .filter((row) => row?.id)
+        .map((row) => ({
+          type: "set",
+          ref: collectionRef(COLLECTIONS.joinInvites).doc(String(row.id)),
+          data: row
+        }))
+    );
+  }
+  log("join invites bulk add", { requested: invites.length });
   return invites;
 }
 

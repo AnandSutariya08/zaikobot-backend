@@ -43,9 +43,14 @@ dotenv.config();
 const app = express();
 const PORT = Number(process.env.PORT || 4000);
 const MIN_INTERVAL_SECONDS = 3;
+const MAX_UPLOAD_IMAGE_BYTES = 2 * 1024 * 1024;
+const MAX_IMAGE_DIMENSION = 1600;
 const scheduleTimers = new Map();
 const intervalTimers = new Map();
 const intervalRunning = new Set();
+
+const asyncHandler = (fn) => (req, res, next) =>
+  Promise.resolve(fn(req, res, next)).catch(next);
 
 const log = (message, meta) => {
   if (meta === undefined) {
@@ -125,7 +130,14 @@ async function optimizeImageBase64Lossless(imageBase64, imageMimeInput = "") {
   try {
     let output = input;
     let outputMime = mime;
-    if (mime === "image/png") {
+    if (input.length > MAX_UPLOAD_IMAGE_BYTES && mime !== "image/gif" && mime !== "image/svg+xml") {
+      output = await sharp(input)
+        .rotate()
+        .resize(MAX_IMAGE_DIMENSION, MAX_IMAGE_DIMENSION, { fit: "inside", withoutEnlargement: true })
+        .webp({ quality: 86 })
+        .toBuffer();
+      outputMime = "image/webp";
+    } else if (mime === "image/png") {
       output = await sharp(input).png({ compressionLevel: 9, adaptiveFiltering: true }).toBuffer();
     } else if (mime === "image/webp") {
       output = await sharp(input).webp({ lossless: true }).toBuffer();
@@ -381,7 +393,7 @@ app.get("/api/health", (_req, res) => {
   res.json({ ok: true, service: "telegram-product-server" });
 });
 
-app.get("/api/telegram/check", async (req, res) => {
+app.get("/api/telegram/check", asyncHandler(async (req, res) => {
   try {
     const channelId = String(req.query.channelId || "");
     const data = channelId ? await verifyChannel(channelId) : await verifyTelegramSetup();
@@ -393,14 +405,14 @@ app.get("/api/telegram/check", async (req, res) => {
       hint: "Use valid channel ID (@username or -100...) and add bot as admin with posting permission."
     });
   }
-});
+}));
 
-app.get("/api/channels", async (_req, res) => {
+app.get("/api/channels", asyncHandler(async (_req, res) => {
   const channels = await getChannels();
   res.json({ ok: true, channels });
-});
+}));
 
-app.post("/api/channels", async (req, res) => {
+app.post("/api/channels", asyncHandler(async (req, res) => {
   const { channelId } = req.body ?? {};
   if (!channelId || typeof channelId !== "string") {
     return res.status(400).json({ ok: false, error: "channelId is required" });
@@ -425,24 +437,24 @@ app.post("/api/channels", async (req, res) => {
       error: error instanceof Error ? error.message : String(error)
     });
   }
-});
+}));
 
-app.delete("/api/channels/:id", async (req, res) => {
+app.delete("/api/channels/:id", asyncHandler(async (req, res) => {
   const removed = await deleteChannel(req.params.id);
   if (!removed) {
     return res.status(404).json({ ok: false, error: "channel not found" });
   }
   return res.json({ ok: true });
-});
+}));
 
-app.get("/api/subscribers", async (req, res) => {
+app.get("/api/subscribers", asyncHandler(async (req, res) => {
   const channelId = String(req.query.channelId || "").trim();
   const subscribers = await getSubscribers();
   const list = channelId ? subscribers.filter((x) => x.channelIdNormalized === channelId) : subscribers;
   return res.json({ ok: true, subscribers: list });
-});
+}));
 
-app.get("/api/join-invites", async (req, res) => {
+app.get("/api/join-invites", asyncHandler(async (req, res) => {
   const channelId = String(req.query.channelId || "").trim();
   const number = normalizePhoneNumber(req.query.number);
   const invites = await getJoinInvites();
@@ -452,9 +464,9 @@ app.get("/api/join-invites", async (req, res) => {
     return true;
   });
   return res.json({ ok: true, invites: list });
-});
+}));
 
-app.post("/api/subscribers/bulk", async (req, res) => {
+app.post("/api/subscribers/bulk", asyncHandler(async (req, res) => {
   const { channelId, numbers, rawNumbers } = req.body ?? {};
   if (!channelId || typeof channelId !== "string") {
     return res.status(400).json({ ok: false, error: "channelId is required" });
@@ -482,9 +494,9 @@ app.post("/api/subscribers/bulk", async (req, res) => {
     note:
       "Numbers are stored for this channel. Telegram bot API cannot directly subscribe phone numbers to channels."
   });
-});
+}));
 
-app.post("/api/join-invites/bulk", async (req, res) => {
+app.post("/api/join-invites/bulk", asyncHandler(async (req, res) => {
   const { channelId, numbers, rawNumbers, expireMinutes } = req.body ?? {};
   if (!channelId || typeof channelId !== "string") {
     return res.status(400).json({ ok: false, error: "channelId is required" });
@@ -554,19 +566,19 @@ app.post("/api/join-invites/bulk", async (req, res) => {
     })),
     failures
   });
-});
+}));
 
-app.get("/api/products", async (_req, res) => {
+app.get("/api/products", asyncHandler(async (_req, res) => {
   const products = await getProducts();
   res.json({ ok: true, products });
-});
+}));
 
-app.get("/api/product-groups", async (_req, res) => {
+app.get("/api/product-groups", asyncHandler(async (_req, res) => {
   const groups = await getProductGroups();
   return res.json({ ok: true, groups });
-});
+}));
 
-app.post("/api/product-groups", async (req, res) => {
+app.post("/api/product-groups", asyncHandler(async (req, res) => {
   const { name, productIds } = req.body ?? {};
   const cleanName = String(name || "").trim();
   if (!cleanName) {
@@ -593,9 +605,9 @@ app.post("/api/product-groups", async (req, res) => {
   };
   await addProductGroup(group);
   return res.status(201).json({ ok: true, group });
-});
+}));
 
-app.put("/api/product-groups/:id", async (req, res) => {
+app.put("/api/product-groups/:id", asyncHandler(async (req, res) => {
   const { name, productIds } = req.body ?? {};
   const patch = {};
 
@@ -625,17 +637,17 @@ app.put("/api/product-groups/:id", async (req, res) => {
     return res.status(404).json({ ok: false, error: "group not found" });
   }
   return res.json({ ok: true, group: updated });
-});
+}));
 
-app.delete("/api/product-groups/:id", async (req, res) => {
+app.delete("/api/product-groups/:id", asyncHandler(async (req, res) => {
   const removed = await deleteProductGroup(req.params.id);
   if (!removed) {
     return res.status(404).json({ ok: false, error: "group not found" });
   }
   return res.json({ ok: true });
-});
+}));
 
-app.post("/api/products", async (req, res) => {
+app.post("/api/products", asyncHandler(async (req, res) => {
   const { name, price, details, imageUrl, imageBase64, imageMime, imageFileName } = req.body ?? {};
   if (!name || typeof name !== "string") {
     return res.status(400).json({ ok: false, error: "name is required" });
@@ -670,35 +682,55 @@ app.post("/api/products", async (req, res) => {
   } catch (error) {
     return res.status(400).json({ ok: false, error: error instanceof Error ? error.message : String(error) });
   }
-});
+}));
 
-app.put("/api/products/:id", async (req, res) => {
+app.put("/api/products/:id", asyncHandler(async (req, res) => {
   const { name, price, details, imageUrl, imageBase64, imageMime, imageFileName } = req.body ?? {};
   if (!name || typeof name !== "string") {
     return res.status(400).json({ ok: false, error: "name is required" });
   }
 
   try {
-    const optimized = await optimizeImageBase64Lossless(imageBase64, imageMime);
-    const uploaded = optimized.imageBase64
-      ? await uploadProductImageToFirebase({
-          productId: req.params.id,
-          imageBase64: optimized.imageBase64,
-          imageMime: optimized.imageMime,
-          imageFileName
-        })
-      : null;
+    const patch = {
+      name: name.trim()
+    };
+    if (price !== undefined) patch.price = String(price ?? "").trim();
+    if (details !== undefined) patch.details = String(details ?? "").trim();
 
-    const updated = await updateProduct(req.params.id, {
-      name: name.trim(),
-      price: String(price ?? "").trim(),
-      details: String(details ?? "").trim(),
-      imageUrl: uploaded?.imageUrl || String(imageUrl ?? "").trim(),
-      imageBase64: "",
-      imageMime: uploaded?.imageMime || String(imageMime ?? "").trim(),
-      imageFileName: String(imageFileName ?? "").trim(),
-      imageStoragePath: uploaded?.imageStoragePath || ""
-    });
+    const rawBase64 = String(imageBase64 ?? "").trim();
+    if (rawBase64) {
+      const optimized = await optimizeImageBase64Lossless(rawBase64, imageMime);
+      const uploaded = optimized.imageBase64
+        ? await uploadProductImageToFirebase({
+            productId: req.params.id,
+            imageBase64: optimized.imageBase64,
+            imageMime: optimized.imageMime,
+            imageFileName
+          })
+        : null;
+      if (uploaded) {
+        patch.imageUrl = uploaded.imageUrl;
+        patch.imageBase64 = "";
+        patch.imageMime = uploaded.imageMime;
+        patch.imageFileName = String(imageFileName ?? "").trim();
+        patch.imageStoragePath = uploaded.imageStoragePath;
+      }
+    } else if (imageUrl !== undefined) {
+      const cleanUrl = String(imageUrl ?? "").trim();
+      if (!cleanUrl) {
+        // Explicit image removal by user
+        patch.imageUrl = "";
+        patch.imageBase64 = "";
+        patch.imageMime = "";
+        patch.imageFileName = "";
+        patch.imageStoragePath = "";
+      } else {
+        patch.imageUrl = cleanUrl;
+        patch.imageBase64 = "";
+      }
+    }
+
+    const updated = await updateProduct(req.params.id, patch);
 
     if (!updated) {
       return res.status(404).json({ ok: false, error: "product not found" });
@@ -708,17 +740,17 @@ app.put("/api/products/:id", async (req, res) => {
   } catch (error) {
     return res.status(400).json({ ok: false, error: error instanceof Error ? error.message : String(error) });
   }
-});
+}));
 
-app.delete("/api/products/:id", async (req, res) => {
+app.delete("/api/products/:id", asyncHandler(async (req, res) => {
   const removed = await deleteProduct(req.params.id);
   if (!removed) {
     return res.status(404).json({ ok: false, error: "product not found" });
   }
   return res.json({ ok: true });
-});
+}));
 
-app.post("/api/send", async (req, res) => {
+app.post("/api/send", asyncHandler(async (req, res) => {
   const { productIds, groupIds, groupId, channelIds, channelId } = req.body ?? {};
   const requestedGroupIds = Array.isArray(groupIds) ? groupIds : String(groupId || "").trim() ? [groupId] : [];
   const all = await getProducts();
@@ -766,14 +798,14 @@ app.post("/api/send", async (req, res) => {
     channels: perChannel,
     results: flatResults
   });
-});
+}));
 
-app.get("/api/intervals", async (_req, res) => {
+app.get("/api/intervals", asyncHandler(async (_req, res) => {
   const intervals = await getIntervals();
   return res.json({ ok: true, intervals });
-});
+}));
 
-app.post("/api/intervals", async (req, res) => {
+app.post("/api/intervals", asyncHandler(async (req, res) => {
   const { productIds, groupIds, everySeconds, everyMinutes, channelIds } = req.body ?? {};
 
   if (!Array.isArray(channelIds) || channelIds.length === 0) {
@@ -812,32 +844,32 @@ app.post("/api/intervals", async (req, res) => {
   await addInterval(intervalJob);
   startIntervalTimer(intervalJob);
   return res.status(201).json({ ok: true, interval: intervalJob });
-});
+}));
 
-app.post("/api/intervals/:id/start", async (req, res) => {
+app.post("/api/intervals/:id/start", asyncHandler(async (req, res) => {
   const updated = await updateInterval(req.params.id, { status: "active", lastError: "" });
   if (!updated) {
     return res.status(404).json({ ok: false, error: "interval not found" });
   }
   startIntervalTimer(updated);
   return res.json({ ok: true, interval: updated });
-});
+}));
 
-app.post("/api/intervals/:id/stop", async (req, res) => {
+app.post("/api/intervals/:id/stop", asyncHandler(async (req, res) => {
   clearIntervalTimer(req.params.id);
   const updated = await updateInterval(req.params.id, { status: "stopped" });
   if (!updated) {
     return res.status(404).json({ ok: false, error: "interval not found" });
   }
   return res.json({ ok: true, interval: updated });
-});
+}));
 
-app.get("/api/schedules", async (_req, res) => {
+app.get("/api/schedules", asyncHandler(async (_req, res) => {
   const schedules = await getSchedules();
   res.json({ ok: true, schedules });
-});
+}));
 
-app.post("/api/schedules", async (req, res) => {
+app.post("/api/schedules", asyncHandler(async (req, res) => {
   const { channelId, productIds, sendAt } = req.body ?? {};
   if (!channelId || typeof channelId !== "string") {
     return res.status(400).json({ ok: false, error: "channelId is required" });
@@ -874,18 +906,18 @@ app.post("/api/schedules", async (req, res) => {
       error: error instanceof Error ? error.message : String(error)
     });
   }
-});
+}));
 
-app.delete("/api/schedules/:id", async (req, res) => {
+app.delete("/api/schedules/:id", asyncHandler(async (req, res) => {
   clearScheduleTimer(req.params.id);
   const removed = await deleteSchedule(req.params.id);
   if (!removed) {
     return res.status(404).json({ ok: false, error: "schedule not found" });
   }
   return res.json({ ok: true });
-});
+}));
 
-app.post("/api/telegram/webhook", async (req, res) => {
+app.post("/api/telegram/webhook", asyncHandler(async (req, res) => {
   const secret = String(process.env.TELEGRAM_WEBHOOK_SECRET || "").trim();
   if (secret) {
     const incoming = String(req.headers["x-telegram-bot-api-secret-token"] || "");
@@ -943,6 +975,17 @@ app.post("/api/telegram/webhook", async (req, res) => {
     });
     return res.status(400).json({ ok: false, handled: true, approved: false, error: message, inviteId: issuedInvite.id });
   }
+}));
+
+app.use((err, _req, res, _next) => {
+  log("unhandled request error", {
+    error: err instanceof Error ? err.message : String(err)
+  });
+  const status = err?.status || err?.statusCode || 500;
+  res.status(status).json({
+    ok: false,
+    error: err instanceof Error ? err.message : "Internal server error"
+  });
 });
 
 app.listen(PORT, () => {
