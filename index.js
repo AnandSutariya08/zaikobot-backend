@@ -935,9 +935,10 @@ app.post("/api/images/repair", asyncHandler(async (req, res) => {
 
 app.post("/api/images/backup-all", asyncHandler(async (req, res) => {
   const limit = Math.max(1, Math.min(300, Number(req.query.limit || 120) || 120));
+  const offset = Math.max(0, Number(req.query.offset || 0) || 0);
   const [products, backupIds] = await Promise.all([getProducts(), getProductImageBackupIds()]);
   const pending = products.filter((p) => !backupIds.has(p.id) && (p.imageUrl || p.imageStoragePath));
-  const batch = pending.slice(0, limit);
+  const batch = pending.slice(offset, offset + limit);
 
   let idx = 0;
   let backedUp = 0;
