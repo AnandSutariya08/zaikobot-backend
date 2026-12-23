@@ -13,9 +13,12 @@ import {
   deleteChannel,
   deleteProduct,
   deleteProductGroup,
+  deleteProductImageBackup,
   deleteSchedule,
   getChannels,
   getIntervals,
+  getProductById,
+  getProductImageBackupIds,
   getProducts,
   getProductGroups,
   getSubscribers,
@@ -30,6 +33,12 @@ import {
   findJoinInvite,
   addProductGroup
 } from "./store.js";
+import {
+  backupProductImageBuffer,
+  getEffectiveStoragePath,
+  repairProductImageInStorage,
+  resolveProductImageBuffer
+} from "./imageBackup.js";
 import {
   approveJoinRequest,
   createJoinRequestInviteLink,
@@ -109,6 +118,8 @@ async function uploadProductImageToFirebase({ productId, imageBase64, imageMime,
       }
     }
   });
+
+  await backupProductImageBuffer(productId, buffer, mime).catch(() => {});
 
   const encodedPath = encodeURIComponent(imageStoragePath);
   const imageUrl = `https://firebasestorage.googleapis.com/v0/b/${bucket.name}/o/${encodedPath}?alt=media&token=${token}`;
@@ -724,6 +735,7 @@ app.put("/api/products/:id", asyncHandler(async (req, res) => {
         patch.imageMime = "";
         patch.imageFileName = "";
         patch.imageStoragePath = "";
+        await deleteProductImageBackup(req.params.id);
       } else {
         patch.imageUrl = cleanUrl;
         patch.imageBase64 = "";
@@ -748,6 +760,220 @@ app.delete("/api/products/:id", asyncHandler(async (req, res) => {
     return res.status(404).json({ ok: false, error: "product not found" });
   }
   return res.json({ ok: true });
+}));
+
+app.get("/api/products/:id/image", asyncHandler(async (req, res) => {
+  const product = await getProductById(req.params.id);
+  if (!product) {
+    return res.status(404).json({ ok: false, error: "product not found" });
+  }
+
+  const resolved = await resolveProductImageBuffer(product, { lazyBackup: true });
+  if (resolved?.buffer?.length) {
+    res.setHeader("Content-Type", resolved.mime || "image/jpeg");
+    res.setHeader("Cache-Control", "public, max-age=86400");
+    res.setHeader("X-Image-Source", resolved.source || "unknown");
+    return res.send(resolved.buffer);
+  }
+
+  const externalUrl = String(product.imageUrl || "").trim();
+  if (externalUrl && !externalUrl.includes(`/api/products/${product.id}/image`)) {
+    try {
+      const upstream = await fetch(externalUrl);
+      if (upstream.ok) {
+        const mime = upstream.headers.get("content-type") || "image/jpeg";
+        if (mime.toLowerCase().startsWith("image/")) {
+          const buf = Buffer.from(await upstream.arrayBuffer());
+          if (buf.length > 0) {
+            backupProductImageBuffer(product.id, buf, mime).catch(() => {});
+            res.setHeader("Content-Type", mime);
+            res.setHeader("Cache-Control", "public, max-age=86400");
+            res.setHeader("X-Image-Source", "upstream-url");
+            return res.send(buf);
+          }
+        }
+      }
+    } catch {
+      // Ignore upstream errors.
+    }
+  }
+
+  return res.status(404).json({ ok: false, error: "image not found" });
+}));
+
+app.get("/api/images/audit", asyncHandler(async (req, res) => {
+  const limit = Math.max(1, Math.min(2000, Number(req.query.limit || 1500) || 1500));
+  const [products, backupIds] = await Promise.all([getProducts(), getProductImageBackupIds()]);
+  const bucket = storage.bucket();
+
+  const slice = products.slice(0, limit);
+  let idx = 0;
+  let existsInBucket = 0;
+  let missingInBucket = 0;
+  let noStoragePath = 0;
+  const missingSamples = [];
+
+  async function worker() {
+    while (true) {
+      const i = idx++;
+      if (i >= slice.length) return;
+      const p = slice[i];
+      const storagePath = getEffectiveStoragePath(p);
+      if (!storagePath) {
+        noStoragePath += 1;
+        continue;
+      }
+      try {
+        const [exists] = await bucket.file(storagePath).exists();
+        if (exists) {
+          existsInBucket += 1;
+        } else {
+          missingInBucket += 1;
+          if (missingSamples.length < 15) {
+            missingSamples.push({
+              id: p.id,
+              name: p.name,
+              storagePath,
+              hasBackup: backupIds.has(p.id),
+              createdAt: p.createdAt,
+              updatedAt: p.updatedAt || ""
+            });
+          }
+        }
+      } catch {
+        missingInBucket += 1;
+      }
+    }
+  }
+
+  await Promise.all(Array.from({ length: 20 }, worker));
+
+  return res.json({
+    ok: true,
+    totalProducts: products.length,
+    checked: slice.length,
+    existsInBucket,
+    missingInBucket,
+    noStoragePath,
+    backedUpCount: backupIds.size,
+    missingSamples
+  });
+}));
+
+app.post("/api/images/repair", asyncHandler(async (req, res) => {
+  const limit = Math.max(1, Math.min(500, Number(req.query.limit || 150) || 150));
+  const products = await getProducts();
+
+  // Check public URL reachability first to target broken URLs without touching working ones unless requested.
+  let idx = 0;
+  const broken = [];
+  async function checkWorker() {
+    while (true) {
+      const i = idx++;
+      if (i >= products.length) return;
+      const p = products[i];
+      if (!p.imageUrl) {
+        if (getEffectiveStoragePath(p)) broken.push(p);
+        continue;
+      }
+      try {
+        const r = await fetch(p.imageUrl, { method: "HEAD" });
+        if (!r.ok) broken.push(p);
+      } catch {
+        broken.push(p);
+      }
+    }
+  }
+  await Promise.all(Array.from({ length: 25 }, checkWorker));
+
+  const batch = broken.slice(0, limit);
+  let rIdx = 0;
+  let repaired = 0;
+  let missingInStorage = 0;
+  const details = [];
+
+  async function repairWorker() {
+    while (true) {
+      const i = rIdx++;
+      if (i >= batch.length) return;
+      const p = batch[i];
+      try {
+        const result = await repairProductImageInStorage(p);
+        if (result.repaired) {
+          repaired += 1;
+        } else {
+          missingInStorage += 1;
+        }
+        if (details.length < 20) {
+          details.push({ id: p.id, name: p.name, ...result });
+        }
+      } catch (err) {
+        missingInStorage += 1;
+        if (details.length < 20) {
+          details.push({
+            id: p.id,
+            name: p.name,
+            repaired: false,
+            error: err instanceof Error ? err.message : String(err)
+          });
+        }
+      }
+    }
+  }
+  await Promise.all(Array.from({ length: 12 }, repairWorker));
+
+  return res.json({
+    ok: true,
+    brokenFound: broken.length,
+    processed: batch.length,
+    repaired,
+    missingInStorage,
+    remaining: Math.max(0, broken.length - batch.length),
+    details
+  });
+}));
+
+app.post("/api/images/backup-all", asyncHandler(async (req, res) => {
+  const limit = Math.max(1, Math.min(300, Number(req.query.limit || 120) || 120));
+  const [products, backupIds] = await Promise.all([getProducts(), getProductImageBackupIds()]);
+  const pending = products.filter((p) => !backupIds.has(p.id) && (p.imageUrl || p.imageStoragePath));
+  const batch = pending.slice(0, limit);
+
+  let idx = 0;
+  let backedUp = 0;
+  let failed = 0;
+
+  async function worker() {
+    while (true) {
+      const i = idx++;
+      if (i >= batch.length) return;
+      const p = batch[i];
+      try {
+        const resolved = await resolveProductImageBuffer(p, { lazyBackup: false });
+        if (resolved?.buffer?.length) {
+          const ok = await backupProductImageBuffer(p.id, resolved.buffer, resolved.mime);
+          if (ok) backedUp += 1;
+          else failed += 1;
+        } else {
+          failed += 1;
+        }
+      } catch {
+        failed += 1;
+      }
+    }
+  }
+  await Promise.all(Array.from({ length: 10 }, worker));
+
+  return res.json({
+    ok: true,
+    totalProducts: products.length,
+    alreadyBackedUp: backupIds.size,
+    pendingBefore: pending.length,
+    processed: batch.length,
+    backedUp,
+    failed,
+    remaining: Math.max(0, pending.length - batch.length)
+  });
 }));
 
 app.post("/api/send", asyncHandler(async (req, res) => {

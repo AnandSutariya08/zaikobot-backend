@@ -2,6 +2,7 @@ import { db } from "./firebaseAdmin.js";
 
 const COLLECTIONS = {
   products: "products",
+  productImageBackups: "productImageBackups",
   productGroups: "productGroups",
   channels: "channels",
   schedules: "schedules",
@@ -92,6 +93,40 @@ export async function getProducts() {
   return sortNewestFirst(await readCollection(COLLECTIONS.products, "products"));
 }
 
+export async function getProductById(id) {
+  const doc = await collectionRef(COLLECTIONS.products).doc(String(id)).get();
+  if (!doc.exists) return null;
+  const data = doc.data() || {};
+  return { id: data.id || doc.id, ...data };
+}
+
+export async function getProductImageBackup(productId) {
+  const doc = await collectionRef(COLLECTIONS.productImageBackups).doc(String(productId)).get();
+  if (!doc.exists) return null;
+  return doc.data() || null;
+}
+
+export async function getProductImageBackupIds() {
+  const snapshot = await collectionRef(COLLECTIONS.productImageBackups).select().get();
+  return new Set(snapshot.docs.map((doc) => doc.id));
+}
+
+export async function saveProductImageBackup(productId, { base64, mime }) {
+  const cleanBase64 = String(base64 || "").trim();
+  if (!productId || !cleanBase64) return false;
+  await collectionRef(COLLECTIONS.productImageBackups).doc(String(productId)).set({
+    productId: String(productId),
+    base64: cleanBase64,
+    mime: String(mime || "image/webp").trim(),
+    updatedAt: new Date().toISOString()
+  });
+  return true;
+}
+
+export async function deleteProductImageBackup(productId) {
+  await deleteById(COLLECTIONS.productImageBackups, productId).catch(() => false);
+}
+
 export async function saveProducts(products) {
   await replaceCollection(COLLECTIONS.products, "products", products);
 }
@@ -104,6 +139,9 @@ export async function addProduct(product) {
 
 export async function deleteProduct(id) {
   const removed = await deleteById(COLLECTIONS.products, id);
+  if (removed) {
+    await deleteProductImageBackup(id);
+  }
   log("product delete requested", { id, removed });
   return removed;
 }

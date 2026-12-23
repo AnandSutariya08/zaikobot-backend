@@ -1,4 +1,5 @@
 import dotenv from "dotenv";
+import { resolveProductImageBuffer } from "./imageBackup.js";
 
 dotenv.config();
 
@@ -118,7 +119,9 @@ function shouldFallbackToMessage(errorMessage) {
     msg.includes("wrong type of the web page content") ||
     msg.includes("failed to get http url content") ||
     msg.includes("wrong file identifier") ||
-    msg.includes("http url specified")
+    msg.includes("http url specified") ||
+    msg.includes("403") ||
+    msg.includes("forbidden")
   );
 }
 
@@ -345,6 +348,23 @@ export async function sendProductToChannel(product, channelIdInput = "") {
       }
 
       log("send photo failed, falling back to uploaded file", { id: product.id, reason: message });
+      const resolved = await resolveProductImageBuffer(product, { lazyBackup: false }).catch(() => null);
+      if (resolved?.buffer?.length) {
+        const ext = getExtFromContentType(resolved.mime);
+        const fileName = sanitizeFileName(product.imageFileName, `product.${ext}`);
+        const formData = new FormData();
+        formData.append("chat_id", channelId);
+        formData.append("caption", text.slice(0, 1024));
+        formData.append("photo", new Blob([resolved.buffer], { type: resolved.mime }), fileName);
+        const uploaded = await sendPhotoWithFormData(formData);
+        return {
+          ...uploaded,
+          fallbackUsed: true,
+          fallbackReason: message,
+          transport: `photo-upload-${resolved.source || "backup"}`
+        };
+      }
+
       const fallback = await sendPhotoByUpload(channelId, product.imageUrl, text);
       return { ...fallback, fallbackUsed: true, fallbackReason: message, transport: "photo-upload-fallback" };
     }
